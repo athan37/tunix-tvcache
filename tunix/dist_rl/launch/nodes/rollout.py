@@ -771,6 +771,24 @@ _SAMPLER_BUILDERS: Mapping[str, SamplerBuilder] = {
 }
 
 
+def _tvcache_starts_local_server(tvcache: Mapping[str, Any]) -> bool:
+  """True when this process should start the tvcache binary on localhost."""
+  if not tvcache["enable"]:
+    return False
+  from tunix.rl.agentic.tools import tvcache as tvcache_lib  # pylint: disable=g-import-not-at-top
+
+  return tvcache_lib.is_local_host(str(tvcache["host"]))
+
+
+def _tvcache_runs_drain_loop(tvcache: Mapping[str, Any]) -> bool:
+  """True when snapshot mode needs this process's SandboxManager drain loop.
+
+  Value-only mode (``snapshot: false``) never forks, so there is nothing to
+  drain and every rollout replica can share one server.
+  """
+  return bool(tvcache["enable"]) and bool(tvcache["snapshot"])
+
+
 def _create_rollout_worker(
     hp: resolve_config.DistHyperParameters, worker_id: str, tokenizer: Tokenizer
 ) -> rollout_worker.RolloutWorker:
@@ -782,6 +800,33 @@ def _create_rollout_worker(
   rollout_engine = str(hp.config["rollout_engine"])
   config = _rollout_config(hp, tokenizer, sampler_type=rollout_engine)
   sampler = _SAMPLER_BUILDERS[rollout_engine](hp, worker_id, tokenizer, config)
+  env_config = hp.config_mapping("env_kwargs")
+  max_concurrency = int(
+      hp.config_mapping("agentic_grpo_config")["max_concurrency"]
+  )
+  tvcache = hp.config_mapping("tvcache_config")
+  if tvcache["enable"]:
+    # Env adapters (ToolEnvironment / SWEEnv) accept this as TvcacheConfig.
+    from tunix.rl.agentic.tools import tvcache as tvcache_lib  # pylint: disable=g-import-not-at-top
+
+    if _tvcache_starts_local_server(tvcache):
+      tvcache_lib.ensure_local_server(port=int(tvcache["port"]))
+    tvcache_lib.configure_thread_pool(max_concurrency)
+    cluster = hp.config_mapping("cluster_config")
+    namespace = str(tvcache["namespace"] or "")
+    if not namespace:
+      namespace = str(cluster["run_id"])
+    env_config["tvcache"] = {
+        "host": tvcache["host"],
+        "port": int(tvcache["port"]),
+        "sandbox_class": tvcache["sandbox_class"],
+        "task_id_key": tvcache["task_id_key"],
+        "snapshot": bool(tvcache["snapshot"]),
+        "namespace": namespace,
+        "rpc_timeout_s": float(tvcache["rpc_timeout_s"]),
+        "connect_timeout_s": float(tvcache["connect_timeout_s"]),
+        "connect_retry_after_s": float(tvcache["connect_retry_after_s"]),
+    }
   logging.info("Creating RolloutWorker wrapper...")
   return rollout_worker.RolloutWorker(
       worker_id=worker_id,
@@ -791,11 +836,9 @@ def _create_rollout_worker(
       chat_parser=_create_chat_parser(hp, tokenizer),
       env_name=str(hp.config["env_class_path"]),
       agent_name=str(hp.config["agent_class_path"]),
-      env_config=hp.config_mapping("env_kwargs"),
+      env_config=env_config,
       agent_config=hp.config_mapping("agent_kwargs"),
-      max_concurrency=int(
-          hp.config_mapping("agentic_grpo_config")["max_concurrency"]
-      ),
+      max_concurrency=max_concurrency,
   )
 
 
@@ -869,6 +912,22 @@ def main(
     logging.info("Creating rollout worker service...")
     worker_service = _create_rollout_worker(hp, worker_id, tokenizer)
 
+    drain_task = None
+    drain_stop = None
+    tvcache = hp.config_mapping("tvcache_config")
+    if _tvcache_runs_drain_loop(tvcache):
+      from tunix.rl.agentic.tools import tvcache as tvcache_lib  # pylint: disable=g-import-not-at-top
+
+      drain_stop = asyncio.Event()
+      logging.info(
+          "Starting TVCache SandboxManager drain loop at %s:%s",
+          tvcache["host"],
+          tvcache["port"],
+      )
+      drain_task = asyncio.create_task(
+          tvcache_lib.drain_snapshots(tvcache, drain_stop)
+      )
+
     async def _drain() -> None:
       # Cancel in-flight trajectory collections, then shut down the engine. The
       # engine is shut down even if `stop()` raises (e.g. it re-raises an
@@ -876,7 +935,13 @@ def main(
       try:
         worker_service.stop()
       finally:
-        await worker_service.sampler.stop()
+        try:
+          await worker_service.sampler.stop()
+        finally:
+          if drain_stop is not None:
+            drain_stop.set()
+          if drain_task is not None:
+            await drain_task
 
     await node_utils.serve_worker(
         worker_service,

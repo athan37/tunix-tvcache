@@ -25,3 +25,6 @@
 /docs/sg_execution_times.rst
 /docs/generated
 build/*
+
+# Local prebuilt tvcache servers. Kept on disk, not published with the repo.
+/tunix/rl/agentic/tools/_tvcache_bin/

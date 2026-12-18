@@ -31,7 +31,9 @@ from collections.abc import Mapping, MutableMapping, Sequence
 import datetime
 import getpass
 import hashlib
+import importlib
 import json
+import logging
 import math
 import os
 import pathlib
@@ -49,6 +51,8 @@ from tunix.dist_rl.common import datatypes as dist_rl_datatypes
 from tunix.dist_rl.common import execution_target
 from tunix.dist_rl.common import gcs_cache
 from tunix.dist_rl.distributed.deployment import yaml_generator
+
+logger = logging.getLogger(__name__)
 
 LAUNCH_DIR = pathlib.Path(__file__).parent
 REPO_ROOT = LAUNCH_DIR.parents[3]
@@ -270,6 +274,10 @@ def _finalize_dist_defaults(hp: cli_config.HyperParameters) -> None:
 
   _resolve_sandbox_namespace(hp, target)
 
+  # A later `stop` finds this run's cache by run id. An id filled in here is
+  # not one the operator can pass to that stop, so k8s rejects it when the
+  # cache is on.
+  hp.explicit_run_id = bool(str(cluster["run_id"]).strip())  # type: ignore[attr-defined]
   if not cluster["run_id"]:
     ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S")
     cluster["run_id"] = f"run_{ts}_{os.getpid()}"
@@ -611,6 +619,181 @@ def _validate_rollout_replicas(hp: cli_config.HyperParameters) -> None:
     )
 
 
+def _tool_cache_env_class(hp: cli_config.HyperParameters) -> type | None:
+  """Returns the rollout env class, or None when it cannot be resolved.
+
+  Unresolved classes are left alone. The cache stays under the existing
+  checks instead of guessing that a tool environment has no tool calls.
+
+  Args:
+    hp: Loaded configuration.
+  """
+  name = str(hp.config.get("env_class_path") or "").strip()
+  module_name = str(
+      hp.config_mapping("cluster_config").get("registry_module") or ""
+  ).strip()
+  if not name or not module_name:
+    return None
+  try:
+    importlib.import_module(module_name)
+  except (ImportError, ModuleNotFoundError):
+    return None
+  from tunix.dist_rl.common import registry  # pylint: disable=g-import-not-at-top
+
+  try:
+    return registry.ENV_REGISTRY.get(name)
+  except KeyError:
+    return None
+
+
+_DNS1123_MAX = 54
+_DNS1123_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
+
+
+def _dns1123_name(value: str, *, max_len: int = _DNS1123_MAX) -> str:
+  """Returns a DNS-1123 label, at most ``max_len`` characters.
+
+  The cap leaves room for the ``-ingress`` suffix on the NetworkPolicy name.
+  """
+  cleaned = re.sub(r"[^a-z0-9-]+", "-", value.lower()).strip("-")
+  if not cleaned or not cleaned[0].isalnum():
+    cleaned = f"a{cleaned}".strip("-")
+  cleaned = cleaned[:max_len].strip("-")
+  if not cleaned or _DNS1123_RE.fullmatch(cleaned) is None:
+    raise ValueError(
+        f"{value!r} is not a DNS-1123 name (lowercase letters, digits, and"
+        " hyphens)."
+    )
+  return cleaned
+
+
+def _validate_tvcache_config(hp: cli_config.HyperParameters) -> None:
+  """Checks `tvcache_config` when the tool-value cache is enabled.
+
+  `enable_tool_cache: true` turns `tvcache_config.enable` on. An empty
+  `server_binary` is filled by finding the server or building it on first use,
+  except on Kubernetes, where the cache Deployment runs the binary from the
+  image. An environment that does not accept `tvcache` logs a warning and
+  turns the cache off.
+
+  `snapshot: false` may run on Kubernetes with any rollout replica count. One
+  Deployment per run serves every rollout Pod. `snapshot: true` stays local
+  with one replica, because each process would otherwise run its own drain
+  loop and `R2EGymSandbox.fork` needs Docker.
+
+  Args:
+    hp: Loaded configuration.
+
+  Raises:
+    ValueError: If snapshot mode is not local with one replica, if Kubernetes
+      is missing an explicit run id, or if a cache setting is invalid.
+  """
+  if bool(hp.config.get("enable_tool_cache", False)):
+    hp.config["tvcache_config"]["enable"] = True
+  # Mutate the live config so render_bash_exports sees a resolved binary.
+  tvcache = hp.config["tvcache_config"]
+  if not tvcache["enable"]:
+    return
+  # Lazy import: config resolution must not require the tvcache extra.
+  from tunix.rl.agentic.tools import tvcache as tvcache_lib  # pylint: disable=g-import-not-at-top
+
+  env_cls = _tool_cache_env_class(hp)
+  if env_cls is not None and not tvcache_lib.accepts_tool_cache(env_cls):
+    logger.warning(
+        "enable_tool_cache has no effect on %s: this environment does not"
+        " make tool calls. Training continues without the cache.",
+        env_cls.__name__,
+    )
+    tvcache["enable"] = False
+    return
+  cluster = hp.config["cluster_config"]
+  snapshot = tvcache["snapshot"]
+  if not isinstance(snapshot, bool):
+    raise ValueError(
+        f"tvcache_config.snapshot must be a bool, got {snapshot!r}."
+    )
+  target = str(cluster["target"])
+  replicas = cluster["rollout_replicas"]
+  if snapshot:
+    if target != "local" or replicas != 1:
+      raise ValueError(
+          "tvcache_config.snapshot=true is only supported for"
+          " cluster_config.target=local with rollout_replicas=1"
+          f" (got target={target!r}, rollout_replicas={replicas})."
+      )
+  elif target not in ("local", "k8s"):
+    raise ValueError(
+        "tvcache_config.enable=true supports cluster_config.target local or"
+        f" k8s, got {target!r}."
+    )
+  if target == "k8s":
+    if not getattr(hp, "explicit_run_id", False):
+      raise ValueError(
+          "tvcache on cluster_config.target=k8s requires an explicit"
+          " cluster_config.run_id. A generated id cannot be passed to a later"
+          " stop, so that stop would not find this run's cache."
+      )
+    k8s = cluster["k8s"]
+    raw_id = str(k8s["tvcache_id"] or "")
+    if raw_id.strip():
+      tvcache_id = _dns1123_name(raw_id)
+      if tvcache_id != raw_id:
+        raise ValueError(
+            "cluster_config.k8s.tvcache_id must be a DNS-1123 name of at most"
+            f" {_DNS1123_MAX} characters, got {raw_id!r}."
+        )
+    else:
+      tvcache_id = _dns1123_name(f"{cluster['run_id']}-tvcache")
+      k8s["tvcache_id"] = tvcache_id
+    tvcache["host"] = tvcache_id
+  else:
+    server_binary = tvcache["server_binary"]
+    if not isinstance(server_binary, str) or not server_binary.strip():
+      try:
+        tvcache["server_binary"] = tvcache_lib.resolve_server_binary()
+      except FileNotFoundError as exc:
+        raise ValueError(str(exc)) from exc
+    if replicas != 1 and target == "local" and snapshot:
+      raise ValueError(
+          "tvcache_config.snapshot=true requires"
+          " cluster_config.rollout_replicas=1"
+          f" (got {replicas})."
+      )
+  port = tvcache["port"]
+  if isinstance(port, bool) or not isinstance(port, int) or port <= 0:
+    raise ValueError(
+        f"tvcache_config.port must be a positive int, got {port!r}."
+    )
+  policy = tvcache["eviction_policy"]
+  if policy not in ("ttl_and_watermark", "none"):
+    raise ValueError(
+        "tvcache_config.eviction_policy must be 'ttl_and_watermark' or 'none',"
+        f" got {policy!r}."
+    )
+  for key in ("rpc_timeout_s", "connect_timeout_s", "connect_retry_after_s"):
+    timeout = tvcache[key]
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+      raise ValueError(
+          f"tvcache_config.{key} must be a positive number, got {timeout!r}."
+      )
+    if float(timeout) <= 0:
+      raise ValueError(
+          f"tvcache_config.{key} must be a positive number, got {timeout!r}."
+      )
+  if target == "k8s":
+    ready = cluster["k8s"]["tvcache_ready_timeout_s"]
+    if isinstance(ready, bool) or not isinstance(ready, (int, float)):
+      raise ValueError(
+          "cluster_config.k8s.tvcache_ready_timeout_s must be a positive"
+          f" number, got {ready!r}."
+      )
+    if float(ready) <= 0:
+      raise ValueError(
+          "cluster_config.k8s.tvcache_ready_timeout_s must be a positive"
+          f" number, got {ready!r}."
+      )
+
+
 def _validate_trajectory_logging(hp: cli_config.HyperParameters) -> None:
   """Checks `dist_training_config.trajectory_logging`.
 
@@ -881,6 +1064,7 @@ def _validate_dist_invariants(hp: cli_config.HyperParameters) -> None:
   _validate_k8s_worker_jobsets(hp)
   _validate_rollout_replicas(hp)
   _validate_role_env(hp)
+  _validate_tvcache_config(hp)
   _validate_trajectory_logging(hp)
   _validate_rollout_logps_settings(hp)
   _validate_fault_tolerance(hp)
@@ -1600,6 +1784,7 @@ def render_bash_exports(hp: DistHyperParameters) -> str:
   actor = hp.config_mapping("actor_model_config")
   rollout_model = hp.config_mapping("rollout_model_config")
   ws = hp.config_mapping("weight_sync_config")
+  tvcache = hp.config_mapping("tvcache_config")
   sandbox_k8s = (
       hp.config["kubernetes_config"]
       if isinstance(hp.config["kubernetes_config"], Mapping)
@@ -1687,6 +1872,8 @@ def render_bash_exports(hp: DistHyperParameters) -> str:
       "K8S_ROLLOUT_ID": k8s["rollout_id"],
       "K8S_INFERENCE_ID": k8s["inference_id"],
       "K8S_OTEL_ID": k8s["otel_id"],
+      "K8S_TVCACHE_ID": k8s["tvcache_id"],
+      "TVCACHE_READY_TIMEOUT": k8s["tvcache_ready_timeout_s"],
       "K8S_CPU_MACHINE": k8s["cpu_machine"],
       "K8S_CPU_NODEPOOL": k8s["cpu_nodepool"],
       "K8S_CPU_MEMORY": k8s["cpu_memory"],
@@ -1733,6 +1920,16 @@ def render_bash_exports(hp: DistHyperParameters) -> str:
           if "node_selector_val" in sandbox_k8s
           else ""
       ),
+      "TVCACHE_ENABLE": tvcache["enable"],
+      "TVCACHE_BINARY": tvcache["server_binary"],
+      "TVCACHE_HOST": tvcache["host"],
+      "TVCACHE_PORT": tvcache["port"],
+      "TVCACHE_EVICTION_POLICY": tvcache["eviction_policy"],
+      "TVCACHE_HIGH_WATERMARK_MB": tvcache["high_watermark_mb"],
+      "TVCACHE_LOW_WATERMARK_MB": tvcache["low_watermark_mb"],
+      "TVCACHE_RPC_TIMEOUT_S": tvcache["rpc_timeout_s"],
+      "TVCACHE_CONNECT_TIMEOUT_S": tvcache["connect_timeout_s"],
+      "TVCACHE_CONNECT_RETRY_AFTER_S": tvcache["connect_retry_after_s"],
   }
 
   lines = [f"export {k}={_bash_quote(v)}" for k, v in exports.items()]

@@ -65,6 +65,34 @@ their interface (parameters, description) and either `apply()` (synchronous) or
 discovers, registers, and executes tools by name. It can execute multiple tool
 calls in parallel for efficiency.
 
+### Tool value cache (TVCache)
+
+Install the optional client from this checkout with `pip install '.[tvcache]'`.
+Caching is off by default. For the DeepSWE training scripts, pass
+`--enable_tool_cache`. For the distributed launcher, set
+`enable_tool_cache: true` in the recipe. Environments that do not accept
+`tvcache` continue uncached.
+
+Local runs reuse a server on port 7878 or start one automatically. Set
+`TVCACHE_BINARY` to select an executable. If none is available, Tunix
+builds the pinned Rust server with Git and Cargo, applying the TCP_NODELAY
+patch in a temporary checkout. On Kubernetes, build the image with
+`INSTALL_TVCACHE=true` and set `cluster_config.run_id`. Rollout replicas
+share one value-only server per run.
+
+The key includes the task, prior state-changing calls and current call.
+Tools default to mutating. Override `will_mutate_state` only for reads.
+Use `apply_in_sandbox` for sandbox-dependent operations. The default
+in-memory environment can run independent reads in parallel. Concurrent
+misses may execute the same call twice.
+
+Value-only mode replays missing mutations before execution or grading.
+Cache failures fall back to uncached execution when the sandbox can be
+recovered safely. Step logs report tool hits, grading hits and fallbacks.
+Optional `tvcache_config.snapshot: true` requires a single local rollout
+worker and a fork-capable sandbox. Use `SWEEnv.local_fork_bank` to prepare
+local Docker sandboxes between groups.
+
 ### Agent/Environment interaction
 
 ![Agent/Environment interaction](images/agentic_agent:env.png)

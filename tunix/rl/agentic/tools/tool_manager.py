@@ -77,6 +77,10 @@ class ToolManager:
     """
     return list(self._tool_dict.keys())
 
+  def get_tool(self, name: str) -> base_tool.BaseTool | None:
+    """Returns the registered tool, including tools added after reset."""
+    return self._tool_dict.get(name)
+
   def get_tools(self) -> List[base_tool.BaseTool]:
     """Get a list of all registered tool instances.
 
@@ -136,7 +140,7 @@ class ToolManager:
         ToolOutput: Standardized result containing output, error information,
             or metadata from the tool execution
     """
-    tool = self._tool_dict.get(tool_name)
+    tool = self.get_tool(tool_name)
     if tool is None:
       return base_tool.ToolOutput(
           name=tool_name, error=f"Tool '{tool_name}' not registered."
@@ -166,7 +170,7 @@ class ToolManager:
         ToolOutput: Standardized result containing output, error information,
             or metadata from the tool execution
     """
-    tool = self._tool_dict.get(tool_name)
+    tool = self.get_tool(tool_name)
     if tool is None:
       return base_tool.ToolOutput(
           name=tool_name, error=f"Tool '{tool_name}' not registered."

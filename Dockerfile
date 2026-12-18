@@ -1,3 +1,18 @@
+# TVCache server. Built only when INSTALL_TVCACHE=true; otherwise this stage
+# writes an empty placeholder so the copy below still succeeds.
+ARG INSTALL_TVCACHE=false
+FROM rust:1.85-slim AS tvcache-rust
+ARG INSTALL_TVCACHE=false
+COPY tunix/rl/agentic/tools/build_tvcache.sh tunix/rl/agentic/tools/tvcache.rev tunix/rl/agentic/tools/tvcache.patch /tmp/
+RUN mkdir -p /opt/tvcache/bin && \
+    if [ "$INSTALL_TVCACHE" = "true" ]; then \
+      apt-get update && apt-get install -y git pkg-config libssl-dev && \
+      rm -rf /var/lib/apt/lists/* && \
+      sh /tmp/build_tvcache.sh /opt/tvcache; \
+    else \
+      : > /opt/tvcache/bin/tvcache; \
+    fi
+
 # Base image with Python 3.12
 FROM python:3.12-slim
 
@@ -41,7 +56,12 @@ RUN bash scripts/install_tunix_vllm_requirement.sh
 # Copy pyproject.toml, README.md, and CMakeLists.txt to install dependencies first
 COPY pyproject.toml README.md CMakeLists.txt /app/
 RUN mkdir /app/tunix && touch /app/tunix/__init__.py
-RUN uv pip install ".[tpu]"
+ARG INSTALL_TVCACHE=false
+RUN if [ "$INSTALL_TVCACHE" = "true" ]; then \
+      uv pip install ".[tpu,tvcache]"; \
+    else \
+      uv pip install ".[tpu]"; \
+    fi
 
 # Install SFT/MaxText dependencies (unconditional)
 RUN uv pip install --upgrade flax && \
@@ -73,6 +93,14 @@ RUN if [ "$INSTALL_DEEPSWE_DEPS" = "true" ]; then \
       uv pip install --no-deps git+https://github.com/r2e-gym/r2e-gym.git@0d94c4eb9431cd195c55a7ea3abd54006c9a1735 && \
       sed -i 's/create_repo, upload_folder, HfFolder/create_repo, upload_folder/' /opt/venv/lib/python3.12/site-packages/r2egym/agenthub/utils/utils.py && \
       sed -i 's/self.commit = ParsedCommit(\*\*json.loads(self.commit_json))/self.commit = ParsedCommit(\*\*(json.loads(self.commit_json) if isinstance(self.commit_json, str) else self.commit_json))/' /opt/venv/lib/python3.12/site-packages/r2egym/agenthub/runtime/docker.py; \
+    fi
+
+# The tvcache extra above supplies the matching client.
+COPY --from=tvcache-rust /opt/tvcache/bin/tvcache /opt/tvcache/bin/tvcache
+RUN if [ "$INSTALL_TVCACHE" = "true" ]; then \
+      chmod 755 /opt/tvcache/bin/tvcache; \
+    else \
+      rm -rf /opt/tvcache; \
     fi
 
 # Build argument to conditionally install MaxText dependencies

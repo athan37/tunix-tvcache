@@ -134,6 +134,14 @@ agentic_grpo_config:
 
 reward_functions: []
 
+# Set enable_tool_cache: true to reuse repeated tool results. Left commented so
+# the cache stays off. On Kubernetes also set cluster_config.run_id and build
+# the image with INSTALL_TVCACHE=true. snapshot stays false: one Deployment
+# serves every rollout replica. A cache outage falls open (the episode
+# continues uncached) unless workspace recovery fails. See
+# base_dist_config.yaml and docs/agentic_rl.md.
+# enable_tool_cache: true
+
 env_class_path: "deepswe_env"
 # `DeepSWEEnv` settings for the whole run; each task record adds `entry` and
 # `prompt_id` through `metadata.env_config`.

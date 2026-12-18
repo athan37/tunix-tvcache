@@ -26,6 +26,7 @@ import numpy as np
 from examples.deepswe import sandbox_utils
 from tunix.rl.agentic.environments.base_environment import BaseTaskEnv
 from tunix.rl.agentic.environments.base_environment import EnvStepResult
+from tunix.rl.agentic.tools import tool_cache
 
 # Re-exports for backward compatibility
 PrewarmDatasetIterator = sandbox_utils.PrewarmDatasetIterator
@@ -87,7 +88,7 @@ def _unpack_entry(entry: dict) -> dict:
   return unpacked_entry
 
 
-class SWEEnv(BaseTaskEnv):
+class SWEEnv(tool_cache.CachedEnvironment, BaseTaskEnv):
   """Software Engineering Environment for code-related tasks."""
 
   def __init__(
@@ -104,6 +105,7 @@ class SWEEnv(BaseTaskEnv):
       max_steps: int = 1,
       use_agent_sandbox: bool = False,
       fleet: Any | None = None,
+      tvcache: Any | None = None,
   ):
     """Initialize the SWE environment.
 
@@ -121,6 +123,8 @@ class SWEEnv(BaseTaskEnv):
         use_agent_sandbox: If True, strictly forces SandboxFleet and
           AgentSandboxRuntime.
         fleet: Optional SandboxFleet instance to use.
+        tvcache: Optional grading cache factory or TVCache settings mapping.
+          When set, tool steps and final grading go through tvclient.
     """
     self.entry = _unpack_entry(entry)
     self.step_timeout = step_timeout
@@ -134,6 +138,7 @@ class SWEEnv(BaseTaskEnv):
     self.scaffold = scaffold
     self.use_agent_sandbox = use_agent_sandbox
     self.fleet = fleet
+    self._init_tool_cache(tvcache)
 
     assert scaffold in [
         "r2egym",
@@ -227,7 +232,111 @@ class SWEEnv(BaseTaskEnv):
     elif self.scaffold == "sweagent":
       self.env.add_commands(SWEAGENT_COMMAND_FILES)
 
+  @classmethod
+  def local_fork_bank(
+      cls, config, entries, *, roots_per_task=1, hot_copies=1, **env_kwargs
+  ):
+    """Builds a worker-local bank with a separate RepoEnv owner for each copy.
+
+    Use the same environment options for warm-up and for the rollout. A batch
+    may repeat an instance, but it only needs one registration per cache key.
+    """
+    from examples.deepswe import r2egym_tvcache  # pylint: disable=g-import-not-at-top
+    from tunix.rl.agentic.tools import tvcache  # pylint: disable=g-import-not-at-top
+    from tunix.rl.agentic.tools import tvcache_fork_bank  # pylint: disable=g-import-not-at-top
+
+    if env_kwargs.get("backend") not in ("docker", "docker-readwrite") or (
+        env_kwargs.get("use_agent_sandbox")
+    ):
+      raise ValueError("A local fork bank requires a Docker backend")
+
+    def factory(entry):
+      def create(task_name, env_id=None):
+        owner = cls(entry=dict(entry), **env_kwargs)
+        return r2egym_tvcache.bind_sandbox_cls(owner)(task_name, env_id)
+
+      return create
+
+    factories = {}
+    for entry in entries:
+      env = cls(entry=entry, **env_kwargs)
+      key = tvcache.cache_task_id(
+          config.namespace,
+          env.entry,
+          env._tvcache_identity_extra(),
+          task_id_key=config.task_id_key or "instance_id",
+      )
+      factories[key] = factory(env.entry)
+    return tvcache_fork_bank.TvcacheForkBank(
+        config, factories, roots_per_task=roots_per_task, hot_copies=hot_copies
+    )
+
+  def _task_instruction_from_entry(self) -> str:
+    """Returns the problem text without needing a running container."""
+    for key in ("problem_statement", "instruction", "prompt"):
+      value = self.entry.get(key)
+      if value:
+        return str(value)
+    return str(self.entry.get("instance_id", ""))
+
+  def _reset_tvcache_episode(self) -> None:
+    from examples.deepswe import r2egym_tvcache  # pylint: disable=g-import-not-at-top
+
+    self._drop_tvcache_bridge()
+    assert self._tvcache_config is not None
+    self._tvcache_bridge = self._tvcache_config.open_episode(
+        self.entry,
+        extra=self._tvcache_identity_extra(),
+        default_key="instance_id",
+        sandbox_cls=r2egym_tvcache.bind_sandbox_cls(self),
+    )
+
+  def _resolved_sandbox_image(self) -> str:
+    """Returns the image the sandbox would start, after rewrite."""
+    task_img = self.entry.get("docker_image", "")
+    if isinstance(task_img, (list, np.ndarray)):
+      task_img = task_img[0] if len(task_img) > 0 else ""
+    task_img_str = str(task_img)
+    fleet = self.fleet or getattr(sandbox_utils, "_GLOBAL_FLEET", None)
+    rewrite_fn = _get_image_rewrite_fn(
+        getattr(fleet, "_image_rewrite_fn", None) if fleet is not None else None
+    )
+    if rewrite_fn and task_img_str:
+      task_img_str = rewrite_fn(task_img_str)
+    return task_img_str
+
+  def _tvcache_identity_extra(self) -> dict[str, Any]:
+    """Image and grading settings that must not share a cache entry."""
+    return {
+        "image": self._resolved_sandbox_image(),
+        "grading": {
+            "scaffold": self.scaffold,
+            "step_timeout": self.step_timeout,
+            "reward_timeout": self.reward_timeout,
+            "backend": self.backend,
+        },
+    }
+
+  def _final_reward_via_tvcache(self) -> float:
+    assert self._tvcache_bridge is not None
+    return float(cast(tool_cache.GradingCache, self._tvcache_bridge).test())
+
   def _initial_observation(self) -> Any:
+    self.total_steps = 0
+    if self._tvcache_config is not None:
+      # Executor owns container lifecycle; do not start one here.
+      if self.env is not None:
+        try:
+          self.env.close()
+        except Exception:  # pylint: disable=broad-exception-caught
+          logging.exception(
+              "[SWEEnv] Failed to close leftover env before TVCache"
+          )
+        self.env = None
+      self._reset_tvcache_episode()
+      self.final_reward_fn = self._final_reward_via_tvcache
+      return self._task_instruction_from_entry()
+
     if not self.env:
       if self.use_agent_sandbox:
         self._init_agent_sandbox_env()
@@ -236,17 +345,18 @@ class SWEEnv(BaseTaskEnv):
     else:
       self.env.reset()
 
-    self.final_reward_fn = self.env.compute_reward  # pyrefly: ignore[missing-attribute]
-    self.total_steps = 0
+    self.final_reward_fn = (
+        self.env.compute_reward
+    )  # pyrefly: ignore[missing-attribute]
 
     # Polls docker runtime to get task instruction.
     return self.env.get_task_instruction()  # pyrefly: ignore[missing-attribute]
 
   def _step_impl(self, action: Any) -> EnvStepResult:
     global Action
-    if Action is None:
-      from r2egym.agenthub.action import Action
     if isinstance(action, str):
+      if Action is None:
+        from r2egym.agenthub.action import Action
       action_obj = Action.from_string(action)
     else:
       action_obj = action
@@ -257,6 +367,28 @@ class SWEEnv(BaseTaskEnv):
           reward=0,
           done=False,
           info={"max_steps": self.max_steps},
+      )
+
+    if self._tvcache_bridge is not None:
+      from examples.deepswe import r2egym_tvcache  # pylint: disable=g-import-not-at-top
+
+      raw = self._tvcache_bridge.call(
+          r2egym_tvcache.make_r2egym_tool_call(action_obj)
+      )
+      self.total_steps += 1
+      if raw.startswith("Failed to execute:"):
+        return EnvStepResult(
+            observation=raw,
+            reward=0,
+            done=False,
+            info={"max_steps": self.max_steps, "error": raw},
+        )
+      payload = json.loads(raw)
+      return EnvStepResult(
+          observation=str(payload.get("obs", "")),
+          reward=payload.get("reward", 0),
+          done=bool(payload.get("done", False)),
+          info=payload.get("info", {}),
       )
 
     # RepoEnv always returns 0 reward, must be evaluated by DockerRuntime.
@@ -272,8 +404,12 @@ class SWEEnv(BaseTaskEnv):
 
   def close(self) -> None:
     """Close the environment and clean up resources."""
-    if self.env is not None:
-      self.env.close()
+    self._drop_tvcache_bridge()
+
+    env = self.env
+    if env is not None:
+      env.close()
+      self.env = None
 
     fleet = self.fleet or getattr(sandbox_utils, "_GLOBAL_FLEET", None)
     if (
@@ -289,15 +425,17 @@ class SWEEnv(BaseTaskEnv):
     if (
         self.delete_image
         and not self.use_agent_sandbox
-        and self.env
-        and hasattr(self.env, "runtime")
+        and env is not None
+        and hasattr(env, "runtime")
     ):
-      docker_image = getattr(self.env.runtime, "docker_image", None)
+      docker_image = getattr(env.runtime, "docker_image", None)
       if docker_image:
         os.system(f"docker rmi {docker_image}")
 
   @staticmethod
-  def from_dict(extra_info: dict | str) -> "SWEEnv":  # pyrefly: ignore[bad-override]
+  def from_dict(
+      extra_info: dict | str,
+  ) -> "SWEEnv":  # pyrefly: ignore[bad-override]
     """Create an environment instance from JSON configuration.
 
     Args:

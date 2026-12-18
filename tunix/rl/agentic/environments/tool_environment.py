@@ -21,6 +21,7 @@ framework.
 """
 
 import json
+from collections.abc import Mapping
 from typing import Any, Dict, List
 import uuid
 
@@ -29,10 +30,13 @@ from tunix.rl.agentic.agents import agent_types
 from tunix.rl.agentic.environments import base_environment
 from tunix.rl.agentic.rewards import reward
 from tunix.rl.agentic.tools import base_tool
+from tunix.rl.agentic.tools import tool_cache
 from tunix.rl.agentic.tools import tool_manager
 
 
-class ToolEnvironment(base_environment.BaseTaskEnv):
+class ToolEnvironment(
+    tool_cache.CachedEnvironment, base_environment.BaseTaskEnv
+):
   """Reinforcement learning environment for tool-based agent interactions.
 
   This environment enables agents to execute external tools and receive
@@ -44,6 +48,9 @@ class ToolEnvironment(base_environment.BaseTaskEnv):
   automatic episode termination through 'finish' tool calls or reaching
   `max_steps`, and flexible reward function integration for various
   evaluation strategies.
+
+  When ``tvcache`` is configured, tool calls are routed through TVCache
+  for stateful result reuse across rollouts of the same task.
   """
 
   def __init__(
@@ -53,6 +60,7 @@ class ToolEnvironment(base_environment.BaseTaskEnv):
       tool_map: Dict[str, type[base_tool.BaseTool]],
       reward_fn=None,
       max_steps: int = 10,
+      tvcache: Mapping[str, Any] | tool_cache.CacheFactory | None = None,
       **kwargs,
   ):
     """Initialize the tool environment with task configuration and constraints.
@@ -67,6 +75,8 @@ class ToolEnvironment(base_environment.BaseTaskEnv):
         None, defaults to `dummy_reward` with a warning.
       max_steps (int): Maximum number of interaction steps before forced
         termination. Prevents infinite loops and controls episode length.
+      tvcache: Optional cache factory or TVCache settings mapping.
+        When set, tool calls are looked up / executed through tvclient.
       **kwargs: Additional arguments reserved for future extensions.
     """
     if reward_fn is None:
@@ -86,6 +96,7 @@ class ToolEnvironment(base_environment.BaseTaskEnv):
 
     # Tool execution system for managing available tools and their invocation.
     self.tool_manager = tool_manager.ToolManager(tool_map)
+    self._init_tool_cache(tvcache)
 
   def _initial_observation(self) -> Dict[str, Any]:
     """Reset the environment to initial state for a new episode.
@@ -97,6 +108,9 @@ class ToolEnvironment(base_environment.BaseTaskEnv):
     Returns:
       Dict[str, Any]: The task specification as the initial observation.
     """
+    self._drop_tvcache_bridge()
+    if self._tvcache_config is not None:
+      self._tvcache_bridge = self._tvcache_config.open_episode(self.task or {})
     return self.task
 
   def _step_impl(self, action: Any) -> base_environment.EnvStepResult:
@@ -191,7 +205,8 @@ class ToolEnvironment(base_environment.BaseTaskEnv):
 
     Converts raw tool call dictionaries to ToolCall objects, assigns
     unique IDs if missing, and delegates execution to the ToolManager
-    with parallel execution enabled for performance.
+    with parallel execution enabled for performance. When a TVCache bridge
+    is active, it schedules independent calls and preserves mutation order.
 
     Args:
       tool_calls (List[Dict[str, Any]]): List of tool call specifications
@@ -211,7 +226,38 @@ class ToolEnvironment(base_environment.BaseTaskEnv):
       setattr(call_obj, "id", call_id)
       call_objs.append(call_obj)
 
-    return self.tool_manager.execute_calls(call_objs, parallel=True)
+    if self._tvcache_bridge is None:
+      return self.tool_manager.execute_calls(call_objs, parallel=True)
+    return self._execute_tool_calls_cached(call_objs)
+
+  def _execute_tool_calls_cached(
+      self, call_objs: List[base_tool.ToolCall]
+  ) -> Dict[str, str]:
+    """Keep IDs stable even when independent calls finish out of order."""
+    cache = self._tvcache_bridge
+    assert cache is not None
+    outputs = {}
+    calls = []
+    ids = []
+    for call in call_objs:
+      key = getattr(call, "id")
+      tool = self.tool_manager.get_tool(call.name)
+      if tool is None:
+        outputs[key] = f"Error: Tool '{call.name}' not registered."
+        continue
+      ids.append(key)
+      calls.append(tool_cache.make_tool_call(tool, call))
+    if len(calls) > 1 and isinstance(cache, tool_cache.BatchCache):
+      values = cache.call_many(calls)
+    else:
+      values = [cache.call(call) for call in calls]
+    outputs.update(zip(ids, values, strict=True))
+    return outputs
+
+  def close(self) -> None:
+    """Closes the TVCache bridge if one is open."""
+    self._drop_tvcache_bridge()
+    super().close()
 
   @classmethod
   def from_dict(cls, env_args: Dict[str, Any]) -> "ToolEnvironment":
@@ -224,6 +270,7 @@ class ToolEnvironment(base_environment.BaseTaskEnv):
       * `tool_map` (required) specifies the available tools.
       * `reward_fn` (optional) overrides the default reward function.
       * `max_steps` (optional, defaults to 10) controls episode length.
+      * `tvcache` (optional) enables the TVCache tool-value cache.
       * Any other entries become part of the `task` specification.
 
     Args:
@@ -236,6 +283,7 @@ class ToolEnvironment(base_environment.BaseTaskEnv):
     tool_map = env_args.pop("tool_map", None)
     reward_fn = env_args.pop("reward_fn", None)
     max_steps = env_args.pop("max_steps", 10)
+    tvcache = env_args.pop("tvcache", None)
 
     # Remaining entries form the task specification.
     task = env_args
@@ -245,4 +293,5 @@ class ToolEnvironment(base_environment.BaseTaskEnv):
         tool_map=tool_map,
         reward_fn=reward_fn,
         max_steps=max_steps,
+        tvcache=tvcache,
     )

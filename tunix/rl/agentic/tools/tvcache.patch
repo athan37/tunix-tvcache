@@ -1,0 +1,8 @@
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -40,2 +40,5 @@
+                 let cache_shared_object = Arc::clone(&cache_shared_object);
++                if let Err(error) = tcp_stream.set_nodelay(true) {
++                    error!(%error, "TCP_NODELAY failed");
++                }
+                 let stream = tcp_stream;
